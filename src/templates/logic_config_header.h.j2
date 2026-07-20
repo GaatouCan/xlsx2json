@@ -1,0 +1,81 @@
+{%- macro key_list(keys) %}{% for k in keys %}{{ k.name }}{{ ", " if not loop.last else "" }}{% endfor %}{% endmacro -%}
+{%- macro param_list(keys) %}{% for k in keys %}int {{ k.name }}{{ ", " if not loop.last else "" }}{% endfor %}{% endmacro -%}
+#pragma once
+
+#include "ItemConfigData.h"
+
+#include <actor/BaseActor.h>
+#include <actor/runtime/config/LogicConfig.h>
+
+#include <vector>
+#include <string>
+#include <functional>
+#include <absl/container/flat_hash_map.h>
+#include <nlohmann/json_fwd.hpp>
+
+
+using uranus::actor::runtime::config::LogicConfig;
+using uranus::actor::BaseActor;
+using absl::flat_hash_map;
+using std::vector;
+
+
+class LogicConfig_{{ cls }} final : public LogicConfig {
+
+public:
+{%- for sheet in sheets %}
+    struct {{ sheet.struct }} {
+{%- for field in sheet.fields %}
+        {{ cpp_type(field.type) }} {{ field.name }}{{ " = 0" if field.type in zero_init_types else "" }};
+{%- endfor %}
+    };
+{% endfor %}
+public:
+    DECLARE_LOGIC_CONFIG_GETTER({{ cls }})
+
+    [[nodiscard]] constexpr const char *path() const noexcept override {
+        return "{{ directory }}";
+    }
+
+    int load() override;
+
+    // APIs
+{%- for sheet in sheets %}
+{%- if not sheet.is_multi %}
+    // 获取唯一配置
+    [[nodiscard]] const {{ sheet.struct }} &get{{ sheet.pascal }}Config() const { return {{ sheet.member }}; }
+{%- else %}
+{%- set func_param = "const std::function<bool(const " ~ sheet.struct ~ " &)> &func" %}
+    // 按 {{ key_list(sheet.index_keys) }} 查找配置，未命中返回 nullptr
+    [[nodiscard]] const {{ sheet.struct }} *find{{ sheet.pascal }}Config({{ param_list(sheet.index_keys) }}) const;
+{%- if sheet.index_keys | length == 1 %}
+{#- 单层容器：只有一种遍历；若为 vector 支持反向 -#}
+{%- set reverse = sheet.index_keys[0].is_index %}
+    // 遍历全部配置，func 返回 false 时停止{{ "（reverse=true 反向遍历）" if reverse else "" }}
+    void foreach{{ sheet.pascal }}Config({{ func_param }}{{ ", bool reverse = false" if reverse else "" }}) const;
+{%- else %}
+{#- 多层容器：foreachAllXxx 全量深度遍历；
+    foreachXxx 按前 n-1 个 key 定位后，只遍历最底层容器（若为 vector 支持反向） -#}
+{%- set reverse = sheet.index_keys[-1].is_index %}
+    // 深度遍历全部配置，func 返回 false 时停止
+    void foreachAll{{ sheet.pascal }}Config({{ func_param }}) const;
+    // 定位到 {{ key_list(sheet.index_keys[:-1]) }} 后，仅遍历最内层配置，func 返回 false 时停止{{ "（reverse=true 反向遍历）" if reverse else "" }}
+    void foreach{{ sheet.pascal }}Config({{ param_list(sheet.index_keys[:-1]) }}, {{ func_param }}{{ ", bool reverse = false" if reverse else "" }}) const;
+{%- endif %}
+{%- endif %}
+{% endfor %}
+private:
+{%- for sheet in sheets %}
+    void load{{ sheet.pascal }}Config(const nlohmann::json &data);
+{%- endfor %}
+
+private:
+{%- for sheet in sheets %}
+{%- if not sheet.is_multi %}
+    {{ sheet.struct }} {{ sheet.member }};
+{%- else %}
+    // 索引: {% for k in sheet.index_keys %}{{ k.name }}({{ k.modifier }}){{ " -> " if not loop.last else "" }}{% endfor %}
+    {{ sheet.container_type }} {{ sheet.member }};
+{%- endif %}
+{%- endfor %}
+};

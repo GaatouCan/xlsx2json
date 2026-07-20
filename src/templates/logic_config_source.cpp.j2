@@ -1,0 +1,102 @@
+{%- import "macros.j2" as m -%}
+{%- macro key_list(keys) %}{% for k in keys %}{{ k.name }}{{ ", " if not loop.last else "" }}{% endfor %}{% endmacro -%}
+{%- macro param_list(keys) %}{% for k in keys %}const int {{ k.name }}{{ ", " if not loop.last else "" }}{% endfor %}{% endmacro -%}
+
+{#- 按 index/key 逐层查找 -#}
+{%- macro find_func(sheet) -%}
+// 按 {{ key_list(sheet.index_keys) }} 逐层查找，任意一层缺失即返回 nullptr
+const LogicConfig_{{ cls }}::{{ sheet.struct }} *LogicConfig_{{ cls }}::find{{ sheet.pascal }}Config({{ param_list(sheet.index_keys) }}) const {
+{{- m.find_body(sheet.member, sheet.index_keys, "    ") }}
+}
+{%- endmacro -%}
+
+{#- 单层容器：复用最底层遍历逻辑（vector 支持反向，map 遍历 values） -#}
+{%- macro foreach_single_func(sheet) -%}
+{%- set func_param = "const std::function<bool(const " ~ sheet.struct ~ " &)> &func" -%}
+// 遍历全部配置，func 返回 false 时提前结束
+void LogicConfig_{{ cls }}::foreach{{ sheet.pascal }}Config({{ func_param }}{{ ", bool reverse" if sheet.index_keys[0].is_index else "" }}) const {
+{{- m.foreach_leaf_body(sheet.member, sheet.index_keys, "    ") }}
+}
+{%- endmacro -%}
+
+{#- 多层容器：全量深度遍历 -#}
+{%- macro foreach_all_func(sheet) -%}
+{%- set func_param = "const std::function<bool(const " ~ sheet.struct ~ " &)> &func" -%}
+// 深度遍历全部嵌套容器，func 返回 false 时提前结束
+void LogicConfig_{{ cls }}::foreachAll{{ sheet.pascal }}Config({{ func_param }}) const {
+{{- m.foreach_body(sheet.member, sheet.index_keys, "    ") }}
+}
+{%- endmacro -%}
+
+{#- 多层容器：只遍历定位到的最底层容器 -#}
+{%- macro foreach_leaf_func(sheet) -%}
+{%- set func_param = "const std::function<bool(const " ~ sheet.struct ~ " &)> &func" -%}
+// 定位到 {{ key_list(sheet.index_keys[:-1]) }} 后，仅遍历最内层容器，func 返回 false 时提前结束
+void LogicConfig_{{ cls }}::foreach{{ sheet.pascal }}Config({{ param_list(sheet.index_keys[:-1]) }}, {{ func_param }}{{ ", bool reverse" if sheet.index_keys[-1].is_index else "" }}) const {
+{{- m.foreach_leaf_body(sheet.member, sheet.index_keys, "    ") }}
+}
+{%- endmacro -%}
+
+{#- 解析 JSON 并写入容器 -#}
+{%- macro load_func(sheet) -%}
+{%- if sheet.is_multi -%}
+// 解析 "{{ sheet.json_name }}" JSON 数组，逐行构造 {{ sheet.struct }} 并按 index/key 写入容器
+void LogicConfig_{{ cls }}::load{{ sheet.pascal }}Config(const nlohmann::json &data) {
+    for (const auto &node : data) {
+        {{ sheet.struct }} cfg{};
+{% for field in sheet.fields %}
+{{- m.field_read("cfg", field, "        ") }}
+{%- endfor %}
+{{ m.insert(sheet.member, sheet.index_keys, "        ") }}
+    }
+}
+{%- else -%}
+// 解析 "{{ sheet.json_name }}" 单行配置（仅取首条数据）
+void LogicConfig_{{ cls }}::load{{ sheet.pascal }}Config(const nlohmann::json &data) {
+    const auto &node = data.at(0);
+{% for field in sheet.fields %}
+{{- m.field_read(sheet.member, field, "    ") }}
+{%- endfor %}
+}
+{%- endif -%}
+{%- endmacro -%}
+{%- set blocks = [] -%}
+{%- for sheet in sheets if sheet.is_multi -%}
+{%- do blocks.append(find_func(sheet)) -%}
+{%- if sheet.index_keys | length == 1 -%}
+{%- do blocks.append(foreach_single_func(sheet)) -%}
+{%- else -%}
+{%- do blocks.append(foreach_all_func(sheet)) -%}
+{%- do blocks.append(foreach_leaf_func(sheet)) -%}
+{%- endif -%}
+{%- endfor -%}
+{%- for sheet in sheets -%}
+{%- do blocks.append(load_func(sheet)) -%}
+{%- endfor -%}
+#include "LogicConfig_{{ cls }}.h"
+
+#include <actor/GameWorld.h>
+#include <actor/runtime/config/ConfigManager.h>
+
+#include <cassert>
+#include <fstream>
+{%- if needs_ranges %}
+#include <ranges>
+{%- endif %}
+#include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
+
+
+IMPL_LOGIC_CONFIG_GETTER({{ cls }}, "{{ directory }}")
+
+// 读取 {{ directory }}.json，按工作表分发到各自的加载函数
+int LogicConfig_{{ cls }}::load() {
+    INIT_LOGIC_CONFIG("config/json/{{ directory }}.json");
+{% for sheet in sheets %}
+    LOAD_LOGIC_CONFIG("{{ sheet.json_name }}", load{{ sheet.pascal }}Config)
+{%- endfor %}
+
+    return 0;
+}
+
+{{ blocks | join("\n\n") }}

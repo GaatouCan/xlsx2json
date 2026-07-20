@@ -1,0 +1,170 @@
+{#-
+公共代码块宏。
+
+约定：每个宏输出「以换行开头、不以换行结尾」的若干行，行首缩进由参数 ind 显式给出。
+调用处紧跟在左花括号所在行之后用 {{- macro(...) }} 即可拼出完整函数体。
+-#}
+
+{#- 单个字段的读取代码 -#}
+{%- macro field_read(target, field, ind) -%}
+{%- if field.type == "item" %}
+
+{{ ind }}if (node.contains("{{ field.name }}")) {
+{{ ind }}    {{ target }}.{{ field.name }}.read(node.at("{{ field.name }}"));
+{{ ind }}}
+{%- elif field.type == "itemlist" %}
+
+{{ ind }}if (node.contains("{{ field.name }}")) {
+{{ ind }}    {{ target }}.{{ field.name }} = ItemConfigData::readFromConfig(node["{{ field.name }}"]);
+{{ ind }}}
+{%- else %}
+{{ ind }}{{ target }}.{{ field.name }} = node.at("{{ field.name }}").get<{{ cpp_type(field.type) }}>();
+{%- endif %}
+{%- endmacro -%}
+
+
+{#-
+将 cfg 写入嵌套容器。
+
+index 维度要求数据按下标顺序读取：中间层 vector 逐个扩容、最内层 push_back，
+下标非法（不连续/越界）时 assert 失败；key 维度直接用 map 下标访问，自动建节点。
+-#}
+{%- macro insert(member, keys, ind) -%}
+{%- set ns = namespace(cur=member) -%}
+{%- for key in keys %}
+{%- set is_last = loop.last %}
+{%- if key.is_index %}
+{%- if is_last %}
+
+{{ ind }}assert(cfg.{{ key.name }} == static_cast<int>({{ ns.cur }}.size()));
+
+{{ ind }}{{ ns.cur }}.push_back(cfg);
+{%- else %}
+{%- set size_var = base_name(key.name) ~ "_size" %}
+{{ ind }}{
+{{ ind }}    const int {{ size_var }} = static_cast<int>({{ ns.cur }}.size());
+{{ ind }}    assert(cfg.{{ key.name }} >= 0 && cfg.{{ key.name }} <= {{ size_var }});
+{{ ind }}    if (cfg.{{ key.name }} == {{ size_var }}) {
+{{ ind }}        {{ ns.cur }}.resize({{ size_var }} + 1);
+{{ ind }}    }
+{{ ind }}}
+
+{{ ind }}auto &{{ ref_name(keys[loop.index0 + 1]) }} = {{ ns.cur }}[cfg.{{ key.name }}];
+{%- set ns.cur = ref_name(keys[loop.index0 + 1]) %}
+{%- endif %}
+{%- else %}
+{%- if is_last %}
+{{ ind }}{{ ns.cur }}[cfg.{{ key.name }}] = cfg;
+{%- else %}
+{{ ind }}auto &{{ ref_name(keys[loop.index0 + 1]) }} = {{ ns.cur }}[cfg.{{ key.name }}];
+{%- set ns.cur = ref_name(keys[loop.index0 + 1]) %}
+{%- endif %}
+{%- endif %}
+{%- endfor %}
+{%- endmacro -%}
+
+
+{#- findXxxConfig 的函数体：逐层下钻，任意一层缺失返回 nullptr -#}
+{%- macro find_body(member, keys, ind) -%}
+{%- set ns = namespace(cur=member) -%}
+{%- set map_count = keys | selectattr("is_key") | list | length -%}
+{%- for key in keys %}
+{%- set is_last = loop.last %}
+{%- set next_ref = ref_name(keys[loop.index0 + 1]) if not is_last else "" %}
+{%- if key.is_index %}
+{{ ind }}if ({{ key.name }} < 0 || static_cast<size_t>({{ key.name }}) >= {{ ns.cur }}.size()) {
+{{ ind }}    return nullptr;
+{{ ind }}}
+{%- if is_last %}
+{{ ind }}return &{{ ns.cur }}[{{ key.name }}];
+{%- else %}
+{{ ind }}const auto &{{ next_ref }} = {{ ns.cur }}[{{ key.name }}];
+{%- set ns.cur = next_ref %}
+{%- endif %}
+{%- else %}
+{%- set it = "iter" if map_count == 1 else base_name(key.name) ~ "_iter" %}
+{{ ind }}const auto {{ it }} = {{ ns.cur }}.find({{ key.name }});
+{%- if keys | length == 1 %}
+{{ ind }}return {{ it }} == {{ ns.cur }}.end() ? nullptr : &{{ it }}->second;
+{%- else %}
+{{ ind }}if ({{ it }} == {{ ns.cur }}.end()) {
+{{ ind }}    return nullptr;
+{{ ind }}}
+{%- if is_last %}
+{{ ind }}return &{{ it }}->second;
+{%- else %}
+{{ ind }}const auto &{{ next_ref }} = {{ it }}->second;
+{%- set ns.cur = next_ref %}
+{%- endif %}
+{%- endif %}
+{%- endif %}
+{%- endfor %}
+{%- endmacro -%}
+
+
+{#- foreachAllXxxConfig 的函数体：逐层展开嵌套容器 -#}
+{%- macro foreach_body(member, keys, ind) -%}
+{%- set ns = namespace(cur=member, ind=ind) -%}
+{%- for key in keys %}
+{%- set var = "cfg" if loop.last else ref_name(keys[loop.index0 + 1]) %}
+{{ ns.ind }}for (const auto &{{ var }} : {{ ns.cur }}{{ "" if key.is_index else " | std::views::values" }}) {
+{%- set ns.cur = var %}
+{%- set ns.ind = ns.ind ~ "    " %}
+{%- endfor %}
+{{ ns.ind }}if (!func(cfg))
+{{ ns.ind }}    return;
+{%- for key in keys %}
+{%- set ns.ind = ns.ind[4:] %}
+{{ ns.ind }}}
+{%- endfor %}
+{%- endmacro -%}
+
+
+{#-
+foreachXxxConfig（只遍历最底层容器）的函数体。
+
+先按前 n-1 个 key 逐层下钻定位到最内层容器，任意一层缺失直接 return；
+再遍历该容器。若最内层是 vector，支持 reverse 反向遍历。
+-#}
+{%- macro foreach_leaf_body(member, keys, ind) -%}
+{%- set parents = keys[:-1] -%}
+{%- set leaf = keys[-1] -%}
+{%- set ns = namespace(cur=member) -%}
+{%- set map_count = parents | selectattr("is_key") | list | length -%}
+{%- for key in parents %}
+{%- set ref = ref_name(keys[loop.index0 + 1]) %}
+{%- if key.is_index %}
+{{ ind }}if ({{ key.name }} < 0 || static_cast<size_t>({{ key.name }}) >= {{ ns.cur }}.size())
+{{ ind }}    return;
+
+{{ ind }}const auto &{{ ref }} = {{ ns.cur }}[{{ key.name }}];
+{%- else %}
+{%- set it = "iter" if map_count == 1 else base_name(key.name) ~ "_iter" %}
+{{ ind }}const auto {{ it }} = {{ ns.cur }}.find({{ key.name }});
+{{ ind }}if ({{ it }} == {{ ns.cur }}.end())
+{{ ind }}    return;
+
+{{ ind }}const auto &{{ ref }} = {{ it }}->second;
+{%- endif %}
+{%- set ns.cur = ref %}
+{%- endfor %}
+{%- if leaf.is_index %}
+{{ ind }}if (reverse) {
+{{ ind }}    for (auto it = {{ ns.cur }}.crbegin(); it != {{ ns.cur }}.crend(); ++it) {
+{{ ind }}        if (!func(*it))
+{{ ind }}            return;
+{{ ind }}    }
+{{ ind }}    return;
+{{ ind }}}
+
+{{ ind }}for (const auto &cfg : {{ ns.cur }}) {
+{{ ind }}    if (!func(cfg))
+{{ ind }}        return;
+{{ ind }}}
+{%- else %}
+{{ ind }}for (const auto &cfg : {{ ns.cur }} | std::views::values) {
+{{ ind }}    if (!func(cfg))
+{{ ind }}        return;
+{{ ind }}}
+{%- endif %}
+{%- endmacro -%}
