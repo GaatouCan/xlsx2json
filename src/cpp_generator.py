@@ -51,7 +51,7 @@ def _template_dir() -> Path:
     bundle_dir = getattr(sys, "_MEIPASS", None)
     if bundle_dir:
         return Path(bundle_dir) / "templates"
-    return Path(__file__).parent / "templates"
+    return Path(__file__).parent.parent / "templates"
 
 
 _env = None
