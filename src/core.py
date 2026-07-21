@@ -4,16 +4,11 @@ from typing import Any
 
 import pandas
 
-from field import Field
-from sheet import Sheet
-from xlsx_config import XlsxConfig
+from xlsx_config import XlsxConfig, XlsxField, XlsxSheet
 
 
 VALID_TYPES = {"int", "string", "float", "object", "item", "itemlist"}
 VALID_MODIFIERS = {"index", "key"}
-
-# _parse_cell_value 返回该哨兵表示该字段为空、应被跳过（不写入 key）
-_SKIP_FIELD = object()
 
 
 def read_xlsx_metadata(xlsx_file_path: Path) -> XlsxConfig:
@@ -76,11 +71,15 @@ def export_xlsx_file(xlsx_file_path: str, output_dir: str) -> str:
     for sheet in metadata.sheets:
         if sheet.name not in dfs:
             raise RuntimeError(f"file[{xlsx_file_path}] 找不到工作表 {sheet.name}")
-        merged[sheet.json_name] = _parse_sheet_data(xlsx_file_path, sheet, dfs[sheet.name])
+        merged[sheet.json_name] = _parse_sheet_data(
+            xlsx_file_path, sheet, dfs[sheet.name]
+        )
 
     json_file = Path(output_dir) / f"{metadata.directory}.json"
     json_file.parent.mkdir(parents=True, exist_ok=True)
-    json_file.write_text(json.dumps(merged, indent=4, ensure_ascii=False), encoding="utf-8")
+    json_file.write_text(
+        json.dumps(merged, indent=4, ensure_ascii=False), encoding="utf-8"
+    )
 
     return str(json_file)
 
@@ -103,7 +102,7 @@ def _parse_manifest(df) -> dict[str, Any]:
     return manifest
 
 
-def _parse_sheet_metadata(sheet_name: str, df, manifest: dict[str, Any]) -> Sheet:
+def _parse_sheet_metadata(sheet_name: str, df, manifest: dict[str, Any]) -> XlsxSheet:
     fields = []
 
     for col_index in range(df.shape[1]):
@@ -118,13 +117,17 @@ def _parse_sheet_metadata(sheet_name: str, df, manifest: dict[str, Any]) -> Shee
         base_type, modifier = _parse_field_type(field_type, sheet_name, col_index)
 
         fields.append(
-            Field(desc=desc, name=name, type=base_type, target=target, modifier=modifier)
+            XlsxField(
+                desc=desc, name=name, type=base_type, target=target, modifier=modifier
+            )
         )
 
-    return Sheet(name=sheet_name, json_name=manifest.get(sheet_name), fields=fields)
+    return XlsxSheet(name=sheet_name, json_name=manifest.get(sheet_name), fields=fields)
 
 
-def _parse_field_type(field_type, sheet_name: str, col_index: int) -> tuple[str, str | None]:
+def _parse_field_type(
+    field_type, sheet_name: str, col_index: int
+) -> tuple[str, str | None]:
     """解析字段类型，支持 'int;index'、'int;key' 形式，返回 (基础类型, 修饰符)。"""
     parts = [part.strip() for part in str(field_type).split(";")]
     base_type = parts[0]
@@ -154,7 +157,7 @@ def _parse_field_type(field_type, sheet_name: str, col_index: int) -> tuple[str,
 
 def _parse_sheet_data(
     path: str,
-    sheet: Sheet,
+    sheet: XlsxSheet,
     df,
 ) -> list[dict[str, Any]]:
     sheet_name = sheet.name
@@ -183,7 +186,7 @@ def _parse_sheet_data(
                 continue
 
             parsed = _parse_cell_value(value, col, path, sheet_name, idx)
-            if parsed is _SKIP_FIELD:
+            if parsed is object():
                 continue
 
             item[col.name] = parsed
@@ -193,13 +196,13 @@ def _parse_sheet_data(
     return sheet_data
 
 
-def _parse_cell_value(value, col: Field, path: str, sheet_name: str, idx: int):
+def _parse_cell_value(value, col: XlsxField, path: str, sheet_name: str, idx: int):
     col_name = col.name
     col_type = col.type
 
     # string / item / itemlist 允许 cell 为空，留空时跳过该字段
     if col_type in ("string", "item", "itemlist") and _is_empty(value):
-        return _SKIP_FIELD
+        return object()
 
     if col_type == "object":
         if isinstance(value, str):

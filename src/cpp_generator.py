@@ -1,5 +1,6 @@
 import argparse
 import os
+import platform
 import sys
 
 from dataclasses import dataclass
@@ -8,9 +9,8 @@ from pathlib import Path
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from core import read_xlsx_metadata
-from field import Field
-from sheet import Sheet
-from xlsx_config import XlsxConfig
+from xlsx_config import XlsxConfig, XlsxSheet, XlsxField
+from version import VERSION
 
 # xlsx 字段类型 -> C++ 类型
 _CPP_TYPE = {
@@ -40,8 +40,8 @@ class SheetView:
     pascal: str
     struct: str
     member: str
-    fields: list[Field]
-    index_keys: list[Field]     # 声明顺序的 index/key 字段（由外到内）
+    fields: list[XlsxField]
+    index_keys: list[XlsxField]  # 声明顺序的 index/key 字段（由外到内）
     container_type: str
     is_multi: bool
 
@@ -78,16 +78,23 @@ def _jinja_env() -> Environment:
 def _render(template_name: str, metadata: XlsxConfig) -> str:
     sheets = [_sheet_view(sheet) for sheet in metadata.sheets]
 
-    return _jinja_env().get_template(template_name).render(
-        cls=metadata.class_name,
-        directory=metadata.directory,
-        desc=metadata.desc,
-        sheets=sheets,
-        # std::views::values 仅在存在 map 遍历时需要
-        needs_ranges=any(
-            sheet.is_multi and any(k.is_key for k in sheet.index_keys)
-            for sheet in sheets
-        ),
+    return (
+        _jinja_env()
+        .get_template(template_name)
+        .render(
+            cls=metadata.class_name,
+            directory=metadata.directory,
+            desc=metadata.desc,
+            sheets=sheets,
+            # std::views::values 仅在存在 map 遍历时需要
+            needs_ranges=any(
+                sheet.is_multi and any(k.is_key for k in sheet.index_keys)
+                for sheet in sheets
+            ),
+
+            python_version=platform.python_version(),
+            script_version=VERSION,
+        )
     )
 
 
@@ -113,13 +120,13 @@ def _base_name(name: str) -> str:
     return name
 
 
-def _ref_name(key: Field) -> str:
+def _ref_name(key: XlsxField) -> str:
     """以「该 key 所寻址的容器」命名局部变量：vector 用 _list，map 用 _map。"""
     suffix = "_list" if key.is_index else "_map"
     return _base_name(key.name) + suffix
 
 
-def _sheet_view(sheet: Sheet) -> SheetView:
+def _sheet_view(sheet: XlsxSheet) -> SheetView:
     """整理单个 sheet 的元数据，便于生成代码使用。"""
     pascal = _pascal_case(sheet.json_name)
     struct = f"{pascal}Data"
@@ -171,11 +178,11 @@ def generate_logic_config(src: str, dist: str):
 
     src 可以是单个 xlsx 文件，也可以是包含多个 xlsx 的目录。
     """
-    assert src, 'XLSX 输入路径错误'
-    assert dist, 'LogicConfig 输出路径错误'
+    assert src, "XLSX 输入路径错误"
+    assert dist, "LogicConfig 输出路径错误"
 
-    print(f'-- XLSX 输入路径: {os.getcwd()}\\{src}')
-    print(f'-- LogicConfig 输出路径: {os.getcwd()}\\{dist}')
+    print(f"-- XLSX 输入路径: {os.getcwd()}\\{src}")
+    print(f"-- LogicConfig 输出路径: {os.getcwd()}\\{dist}")
 
     xlsx_files = []
 
@@ -189,7 +196,7 @@ def generate_logic_config(src: str, dist: str):
     dist_path = Path(dist)
     if not dist_path.exists():
         dist_path.mkdir(parents=True, exist_ok=True)
-        print('-- 创建LogicConfig输出路径')
+        print("-- 创建LogicConfig输出路径")
 
     count = 0
     # generated_files = []
@@ -203,30 +210,37 @@ def generate_logic_config(src: str, dist: str):
         if xlsx_file.name.startswith("~$"):
             continue
 
-        print(f'-- \tLoaded {xlsx_file}')
+        print(f"-- \tLoaded {xlsx_file}")
         metadata = read_xlsx_metadata(xlsx_file)
         cls = metadata.class_name
 
         header_file = dist_path / f"LogicConfig_{cls}.h"
         source_file = dist_path / f"LogicConfig_{cls}.cpp"
         header_file.write_text(generate_logic_config_header(metadata), encoding="utf-8")
-        source_file.write_text(generate_logic_config_implement(metadata), encoding="utf-8")
+        source_file.write_text(
+            generate_logic_config_implement(metadata), encoding="utf-8"
+        )
 
         # generated_files.append(str(header_file))
         # generated_files.append(str(source_file))
-        print(f'-- \t已生成 {header_file}')
-        print(f'-- \t已生成 {source_file}')
+        print(f"-- \t已生成 {header_file}")
+        print(f"-- \t已生成 {source_file}")
 
         count += 1
 
-    print(f'-- {count} files has done')
+    print(f"-- {count} files has done")
 
     # return generated_files
 
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="将xlsx配置表转换为json文件")
-    parser.add_argument("--input", type=Path, required=True, help="xlsx文件所在目录，或单个xlsx文件路径")
-    parser.add_argument("--output", type=Path, required=True, help="输出的LogicConfig所在目录")
+    parser.add_argument(
+        "--input", type=Path, required=True, help="xlsx文件所在目录，或单个xlsx文件路径"
+    )
+    parser.add_argument(
+        "--output", type=Path, required=True, help="输出的LogicConfig所在目录"
+    )
     args = parser.parse_args()
 
     generate_logic_config(args.input, args.output)
