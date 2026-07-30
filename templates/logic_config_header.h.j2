@@ -32,7 +32,7 @@ public:
 {%- for sheet in sheets %}
     struct {{ sheet.struct }} {
 {%- for field in sheet.fields %}
-        {{ cpp_type(field.type) }} {{ field.name }}{{ " = 0" if field.type in zero_init_types else "" }};
+        {{ cpp_type[field.type] }} {{ field.name }}{{ " = 0" if field.type in zero_init_types else "" }};
 {%- endfor %}
     };
 {% endfor %}

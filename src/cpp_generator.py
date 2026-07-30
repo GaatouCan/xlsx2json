@@ -1,16 +1,13 @@
 import argparse
 import os
 import platform
-import sys
 
 from dataclasses import dataclass
 from pathlib import Path
 
-from jinja2 import Environment, FileSystemLoader, StrictUndefined
-
 from core import read_xlsx_metadata
-from xlsx_config import XlsxConfig, XlsxSheet, XlsxField
-from version import VERSION
+from configdef import XlsxSheet, XlsxField
+from common import GENERATOR_VERSION, TEMPLATE_ENV
 
 # xlsx 字段类型 -> C++ 类型
 _CPP_TYPE = {
@@ -46,72 +43,6 @@ class SheetView:
     is_multi: bool
 
 
-def _template_dir() -> Path:
-    """模板目录；打包为单文件 exe 时模板被解包到 sys._MEIPASS 下。"""
-    bundle_dir = getattr(sys, "_MEIPASS", None)
-    if bundle_dir:
-        return Path(bundle_dir) / "templates"
-    return Path(__file__).parent.parent / "templates"
-
-
-_env = None
-
-
-def _jinja_env() -> Environment:
-    global _env
-    if _env is None:
-        _env = Environment(
-            loader=FileSystemLoader(_template_dir()),
-            extensions=["jinja2.ext.do"],
-            undefined=StrictUndefined,
-            keep_trailing_newline=True,
-        )
-        _env.globals.update(
-            cpp_type=_cpp_type,
-            base_name=_base_name,
-            ref_name=_ref_name,
-            zero_init_types=_ZERO_INIT_TYPES,
-        )
-    return _env
-
-
-def _render(template_name: str, metadata: XlsxConfig) -> str:
-    sheets = [_sheet_view(sheet) for sheet in metadata.sheets]
-
-    return (
-        _jinja_env()
-        .get_template(template_name)
-        .render(
-            cls=metadata.class_name,
-            directory=metadata.directory,
-            desc=metadata.desc,
-            sheets=sheets,
-            # std::views::values 仅在存在 map 遍历时需要
-            needs_ranges=any(
-                sheet.is_multi and any(k.is_key for k in sheet.index_keys)
-                for sheet in sheets
-            ),
-
-            python_version=platform.python_version(),
-            script_version=VERSION,
-        )
-    )
-
-
-def generate_logic_config_header(metadata: XlsxConfig) -> str:
-    """根据表格元数据 生成读取表格的Logic_Config子类头文件"""
-    return _render(_HEADER_TEMPLATE, metadata)
-
-
-def generate_logic_config_implement(metadata: XlsxConfig) -> str:
-    """根据表格元数据 生成读取表格的Logic_Config子类源文件"""
-    return _render(_SOURCE_TEMPLATE, metadata)
-
-
-def _cpp_type(field_type: str) -> str:
-    return _CPP_TYPE[field_type]
-
-
 def _base_name(name: str) -> str:
     """从 index/key 字段名推导可读的局部变量基名，去掉常见的 _idx/_index/_id 后缀。"""
     for suffix in ("_idx", "_index", "_id"):
@@ -126,36 +57,15 @@ def _ref_name(key: XlsxField) -> str:
     return _base_name(key.name) + suffix
 
 
-def _sheet_view(sheet: XlsxSheet) -> SheetView:
-    """整理单个 sheet 的元数据，便于生成代码使用。"""
-    pascal = _pascal_case(sheet.json_name)
-    struct = f"{pascal}Data"
-    # 仅生成下发到服务端（target 含 's'）的字段
-    fields = [field for field in sheet.fields if field.is_server]
-    keys = [f for f in fields if f.is_index or f.is_key]
-    is_multi = len(keys) > 0
-
-    if len(keys) > _MAX_INDEX_DEPTH:
-        raise ValueError(
-            f"sheet[{sheet.name}] index/key 数量为 {len(keys)}，"
-            f"最多支持 {_MAX_INDEX_DEPTH} 层索引"
-        )
-
-    member = f"{sheet.json_name}s_" if is_multi else f"{sheet.json_name}_"
-
-    return SheetView(
-        json_name=sheet.json_name,
-        pascal=pascal,
-        struct=struct,
-        member=member,
-        fields=fields,
-        index_keys=keys,
-        container_type=_container_type(keys, struct),
-        is_multi=is_multi,
-    )
+TEMPLATE_ENV.globals.update(
+    cpp_type=_CPP_TYPE,
+    base_name=_base_name,
+    ref_name=_ref_name,
+    zero_init_types=_ZERO_INIT_TYPES,
+)
 
 
-def _container_type(keys: list, struct: str) -> str:
+def _container_type(keys: list[XlsxField], struct: str) -> str:
     """按 index/key 声明顺序从左到右（外到内）构造嵌套容器类型。"""
     if not keys:
         return struct
@@ -169,8 +79,31 @@ def _container_type(keys: list, struct: str) -> str:
     return f"flat_hash_map<int, {inner}>"
 
 
-def _pascal_case(name: str) -> str:
-    return "".join(part.capitalize() for part in str(name).split("_"))
+def _sheet_view(sheet: XlsxSheet) -> SheetView:
+    """整理单个 sheet 的元数据，便于生成代码使用。"""
+    pascal = "".join(part.capitalize() for part in str(sheet.json_name).split("_"))
+    struct = f"{pascal}Data"
+    # 仅生成下发到服务端（target 含 's'）的字段
+    fields = [field for field in sheet.fields if field.is_server]
+    keys = [f for f in fields if f.is_index or f.is_key]
+    is_multi = len(keys) > 0
+
+    if len(keys) > _MAX_INDEX_DEPTH:
+        raise ValueError(
+            f"sheet[{sheet.name}] index/key 数量为 {len(keys)}，"
+            f"最多支持 {_MAX_INDEX_DEPTH} 层索引"
+        )
+
+    return SheetView(
+        json_name=sheet.json_name,
+        pascal=pascal,
+        struct=struct,
+        member=f"{sheet.json_name}s_" if is_multi else f"{sheet.json_name}_",
+        fields=fields,
+        index_keys=keys,
+        container_type=_container_type(keys, struct),
+        is_multi=is_multi,
+    )
 
 
 def generate_logic_config(src: str, dist: str):
@@ -199,7 +132,6 @@ def generate_logic_config(src: str, dist: str):
         print("-- 创建LogicConfig输出路径")
 
     count = 0
-    # generated_files = []
     for xlsx_file in xlsx_files:
         xlsx_file = Path(xlsx_file)
 
@@ -212,25 +144,39 @@ def generate_logic_config(src: str, dist: str):
 
         print(f"-- \tLoaded {xlsx_file}")
         metadata = read_xlsx_metadata(xlsx_file)
-        cls = metadata.class_name
+        sheets = [_sheet_view(sheet) for sheet in metadata.sheets]
 
-        header_file = dist_path / f"LogicConfig_{cls}.h"
-        source_file = dist_path / f"LogicConfig_{cls}.cpp"
-        header_file.write_text(generate_logic_config_header(metadata), encoding="utf-8")
-        source_file.write_text(
-            generate_logic_config_implement(metadata), encoding="utf-8"
+        context = dict(
+            cls=metadata.class_name,
+            directory=metadata.directory,
+            desc=metadata.desc,
+            sheets=sheets,
+            # std::views::values 仅在存在 map 遍历时需要
+            needs_ranges=any(
+                sheet.is_multi and any(k.is_key for k in sheet.index_keys)
+                for sheet in sheets
+            ),
+            python_version=platform.python_version(),
+            script_version=GENERATOR_VERSION,
         )
 
-        # generated_files.append(str(header_file))
-        # generated_files.append(str(source_file))
+        header_file = dist_path / f"LogicConfig_{metadata.class_name}.h"
+        source_file = dist_path / f"LogicConfig_{metadata.class_name}.cpp"
+        header_file.write_text(
+            TEMPLATE_ENV.get_template(_HEADER_TEMPLATE).render(context),
+            encoding="utf-8",
+        )
+        source_file.write_text(
+            TEMPLATE_ENV.get_template(_SOURCE_TEMPLATE).render(context),
+            encoding="utf-8",
+        )
+
         print(f"-- \t已生成 {header_file}")
         print(f"-- \t已生成 {source_file}")
 
         count += 1
 
     print(f"-- {count} files has done")
-
-    # return generated_files
 
 
 if __name__ == "__main__":

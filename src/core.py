@@ -1,10 +1,10 @@
 import json
+import pandas
+
 from pathlib import Path
 from typing import Any
 
-import pandas
-
-from xlsx_config import XlsxConfig, XlsxField, XlsxSheet
+from configdef import XlsxConfig, XlsxField, XlsxSheet
 
 
 VALID_TYPES = {"int", "string", "float", "object", "item", "itemlist"}
@@ -97,7 +97,7 @@ def _parse_manifest(df) -> dict[str, Any]:
             continue
 
         value = values.iloc[col_index] if col_index < len(values) else None
-        manifest[str(key)] = _json_value(value)
+        manifest[str(key)] = None if pandas.isna(value) else value
 
     return manifest
 
@@ -200,8 +200,10 @@ def _parse_cell_value(value, col: XlsxField, path: str, sheet_name: str, idx: in
     col_name = col.name
     col_type = col.type
 
-    # string / item / itemlist 允许 cell 为空，留空时跳过该字段
-    if col_type in ("string", "item", "itemlist") and _is_empty(value):
+    # string / item / itemlist 允许 cell 为空（NaN 或空白串），留空时跳过该字段
+    if col_type in ("string", "item", "itemlist") and (
+        pandas.isna(value) or (isinstance(value, str) and value.strip() == "")
+    ):
         return object()
 
     if col_type == "object":
@@ -244,15 +246,5 @@ def _cell(df, row_index: int, col_index: int):
     if row_index >= df.shape[0] or col_index >= df.shape[1]:
         return None
 
-    return _json_value(df.iat[row_index, col_index])
-
-
-def _is_empty(value) -> bool:
-    """判断 cell 是否为空：NaN 或空白字符串均视为空。"""
-    return pandas.isna(value) or (isinstance(value, str) and value.strip() == "")
-
-
-def _json_value(value):
-    if pandas.isna(value):
-        return None
-    return value
+    value = df.iat[row_index, col_index]
+    return None if pandas.isna(value) else value

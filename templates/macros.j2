@@ -18,7 +18,7 @@
 {{ ind }}    {{ target }}.{{ field.name }} = ItemConfigData::readFromConfig(node["{{ field.name }}"]);
 {{ ind }}}
 {%- else %}
-{{ ind }}{{ target }}.{{ field.name }} = node.at("{{ field.name }}").get<{{ cpp_type(field.type) }}>();
+{{ ind }}{{ target }}.{{ field.name }} = node.at("{{ field.name }}").get<{{ cpp_type[field.type] }}>();
 {%- endif %}
 {%- endmacro -%}
 
